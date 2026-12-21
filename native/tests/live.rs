@@ -3,7 +3,7 @@
 //! --test-threads=1`.
 
 use steb_native::se::url::{Endpoint, Listing};
-use steb_native::se::{book, feed, http, listing};
+use steb_native::se::{book, donation, download, feed, http, listing};
 
 fn client() -> http::Client {
     http::Client::new()
@@ -55,8 +55,9 @@ fn the_opening_screen_still_parses() {
 
 #[test]
 #[ignore = "hits standardebooks.org"]
-fn a_book_page_still_yields_an_azw3() {
-    let html = client()
+fn a_book_still_downloads_as_a_kindle_book() {
+    let c = client();
+    let html = c
         .text(&Endpoint::Listing(Listing {
             query: Some("dracula".into()),
             ..Default::default()
@@ -69,11 +70,26 @@ fn a_book_page_still_yields_an_azw3() {
         .next()
         .expect("at least one hit for `dracula`");
 
-    let page_html = client()
+    let page_html = c
         .text(&Endpoint::Book(hit.path.clone()))
         .expect("GET book page");
-    let parsed = book::parse(&page_html).expect("book page should carry an azw3");
-    assert!(parsed.azw3.file_name().ends_with(".azw3"));
+    let azw3 = book::parse(&page_html)
+        .expect("book page should carry an azw3")
+        .azw3;
+
+    let donation_html = c
+        .text(&Endpoint::DonationPage(azw3.clone()))
+        .expect("GET donation page");
+    let token = donation::parse(&donation_html, &azw3)
+        .expect("the donation page should carry a download token");
+    let bytes = c
+        .bytes(&Endpoint::Download(azw3, token))
+        .expect("GET azw3 under its token");
+    assert!(
+        download::is_ebook(&bytes),
+        "the tokened URL served {} bytes that are not a MOBI8 container",
+        bytes.len()
+    );
 }
 
 #[test]

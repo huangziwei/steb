@@ -1,6 +1,6 @@
-//! The one place Steb touches the network. [`Client`] takes an [`Endpoint`],
-//! never a string, carrying [`super::url`]'s closed set into every request.
-//! TLS rides `webpki-roots` and the RustCrypto provider.
+//! The one place Steb touches standardebooks.org. [`Client`] takes an
+//! [`Endpoint`], never a string, carrying [`super::url`]'s closed set into
+//! every request. TLS rides `webpki-roots` and the RustCrypto provider.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ pub const USER_AGENT: &str = concat!(
 
 /// Bounds a quiet socket, leaving total transfer time uncapped.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Shorter than [`TIMEOUT`], carrying an unreachable host to `crate::ui::diag`.
+/// Shorter than [`READ_TIMEOUT`]: an unreachable host fails fast to `ui::diag`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Body ceiling for a listing or feed, against a ~50 KB page and a ~60 KB feed.
@@ -28,7 +28,7 @@ const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub enum Error {
     /// No DNS, no route, Wi-Fi off. The variant `crate::ui::diag` acts on.
     Unreachable(String),
-    /// The server answered with a status.
+    /// A status `code` answering `url`.
     Status { code: u16, url: String },
     /// The body was unreadable, or past [`MAX_TEXT_BYTES`].
     Body(String),
@@ -109,7 +109,7 @@ impl Default for Client {
 
 impl Client {
     pub fn new() -> Self {
-        // Explicit: `rustls-no-provider` leaves no default to fall back on.
+        // Rustls over `rustls_rustcrypto::provider()`, the graph's one provider.
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
@@ -120,8 +120,6 @@ impl Client {
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_recv_response(Some(READ_TIMEOUT))
             .tls_config(tls)
-            // `?source=download` skips the interstitial that sets SE's
-            // `download-count` cookie. ureq carries no `cookies` feature.
             .build();
 
         Self {
@@ -129,7 +127,7 @@ impl Client {
         }
     }
 
-    /// A listing or a book page, bounded by [`MAX_TEXT_BYTES`].
+    /// A listing, book page or donation page, bounded by [`MAX_TEXT_BYTES`].
     pub fn text(&self, endpoint: &Endpoint) -> Result<String> {
         let url = endpoint.to_url();
         let mut res = self.agent.get(&url).call().map_err(|e| classify(e, &url))?;
@@ -148,7 +146,7 @@ impl Client {
         Ok(buf)
     }
 
-    /// A conditional GET carrying `have`, short-circuiting on a 304.
+    /// A conditional GET carrying `known`, short-circuiting on a 304.
     pub fn text_if_modified(
         &self,
         endpoint: &Endpoint,
@@ -184,8 +182,7 @@ fn classify(e: ureq::Error, url: &str) -> Error {
             code,
             url: url.to_string(),
         },
-        // DNS, a refused connection, a TLS failure, a timeout: all
-        // [`Error::Unreachable`], the one distinction `crate::ui::diag` acts on.
+        // DNS, refusal, TLS or timeout: the `Unreachable` that `ui::diag` acts on.
         other => Error::Unreachable(other.to_string()),
     }
 }
@@ -205,7 +202,7 @@ mod tests {
     #[test]
     fn user_agent_is_honest_and_not_a_disallowed_crawler() {
         assert!(USER_AGENT.starts_with("Steb/"));
-        // The names SE's robots.txt disallows from the downloads path.
+        // Crawler names disallowed from the downloads path.
         for banned in ["chatgpt-user", "claude-user", "claude-web", "SemrushBot"] {
             assert!(!USER_AGENT.contains(banned));
         }

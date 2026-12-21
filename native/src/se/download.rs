@@ -9,13 +9,12 @@ use std::path::{Path, PathBuf};
 const BOOKMOBI_OFFSET: usize = 0x3c;
 const BOOKMOBI_MAGIC: &[u8] = b"BOOKMOBI";
 
-/// Appended to by [`request_reindex`] to re-index `documents/`.
+/// The flag [`request_reindex`] appends to, re-indexing `documents/`.
 pub const CLEANINDEX: &str = "/mnt/us/system/.cleanindex";
 
 #[derive(Debug)]
 pub enum Error {
-    /// `bytes` carry no [`BOOKMOBI_MAGIC`]: an interstitial or an error page
-    /// under a `.azw3` name.
+    /// No [`BOOKMOBI_MAGIC`]: a donation or error page under a `.azw3` name.
     NotAnEbook,
     Io(io::Error),
 }
@@ -58,7 +57,7 @@ pub fn commit(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf, Erro
     Ok(dest)
 }
 
-/// Appends to [`CLEANINDEX`]. A failed open is dropped.
+/// Appends to [`CLEANINDEX`], dropping any open error.
 pub fn request_reindex() {
     let _ = fs::OpenOptions::new()
         .create(true)
@@ -100,9 +99,9 @@ mod tests {
     }
 
     #[test]
-    fn the_real_interstitial_is_rejected() {
-        let interstitial = include_bytes!("../../tests/fixtures/download-interstitial.html");
-        assert!(!is_ebook(interstitial));
+    fn the_real_donation_page_is_rejected() {
+        let donation = include_bytes!("../../tests/fixtures/donation-dracula.html");
+        assert!(!is_ebook(donation));
     }
 
     #[test]

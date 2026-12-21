@@ -31,7 +31,7 @@ ureq = { version = "3", default-features = false, features = [
     "rustls-webpki-roots",
     "gzip",
 ] }
-# No provider features of its own. `tls12` off.
+# No provider features of its own; ureq's rustls dependency adds `tls12`.
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 # The crypto provider behind `rustls-no-provider`, pinned to git.
 rustls-rustcrypto = { git = "https://github.com/RustCrypto/rustls-rustcrypto", rev = "7b44a2de957b6596d267a920d3aec0d4137defb1" }
@@ -44,15 +44,11 @@ serde_json = "1"
 ab_glyph = "0.2"
 # Cover JPEG/PNG decode and resize for the grid.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-# `install::archive` inflates the deflated entries of a release zip.
-# `rust_backend` (miniz_oxide), never the default zlib: a C build script
-# anywhere in the graph ends the rust-lld cross path.
+# Release-zip inflate for `install::archive`, on the pure-Rust `rust_backend`.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-# Each zip entry against the CRC the archive recorded for it. Already in the
-# graph through `image`'s PNG decoder.
+# Each zip entry against the CRC the archive recorded for it.
 crc32fast = "1"
-# The `.sha256` sidecar published beside a release zip. Already in the graph
-# through `rustls-rustcrypto`.
+# The `.sha256` sidecar published beside a release zip.
 sha2 = "0.11"
 # X11 client over the socket. `allow-unsafe-code` links the system libxcb.
 x11rb = { version = "0.13", default-features = false }

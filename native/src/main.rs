@@ -1,8 +1,8 @@
 //! Steb — search Standard Ebooks from the Kindle and download the `.azw3`. One
-//! paginated cover grid; `search` and `options` open as blocking sub-loops. A
-//! held cover downloads, then `convert` writes a `.kfx`.
+//! paginated cover grid; `search` and `options` open as blocking sub-loops.
+//! [`download`] fires on a held cover, then `convert` writes a `.kfx`.
 
-// This crate root compiles the same files as `lib.rs`.
+// `lib.rs`'s module tree: items only the library reaches are dead code here.
 #![allow(dead_code)]
 
 mod cache;
@@ -50,8 +50,7 @@ const THUMBNAILS_DIR: &str = "/mnt/us/system/thumbnails";
 /// Where `bin/steb.sh` funnels this process's stderr.
 const LOG_PATH: &str = "/mnt/us/logs/steb.log";
 
-/// Body size, a design pixel at [`Scale::DESIGN_DPI`]; `Scale::font` maps it
-/// to the panel.
+/// Body size in design pixels at [`Scale::DESIGN_DPI`], mapped by `Scale::font`.
 const FONT_PX: f32 = 32.0;
 /// The grid as it fits the panel `fb` is drawing at.
 fn layout_for(fb: &Framebuffer) -> grid::Layout {
@@ -63,11 +62,9 @@ fn layout_for(fb: &Framebuffer) -> grid::Layout {
     )
 }
 
-/// How long a cover must be held, within [`ARM_SLOP_PX`], before its download
-/// arms and fires. A tap downloads nothing.
+/// Hold time, within [`ARM_SLOP_PX`], before a cover's download arms and fires.
 const ARM_THRESHOLD: Duration = Duration::from_millis(1000);
-/// Max drift, either axis, across a hold. A design pixel, one physical
-/// distance on every panel.
+/// Max drift on either axis across a hold, in design pixels.
 const ARM_SLOP_PX: u32 = 40;
 
 /// [`ARM_SLOP_PX`] on a panel `fb_xres` wide.
@@ -98,8 +95,8 @@ fn cell_rect(layout: grid::Layout, cell_x: i32, cell_y: i32) -> MxcfbRect {
     }
 }
 
-/// A cover outlined under a finger. A release before [`ARM_THRESHOLD`] draws
-/// the hint; a hold past it fires the download.
+/// A cover outlined under a finger since `down_at`: the download at
+/// [`ARM_THRESHOLD`], the hint on an earlier `Up`.
 struct Armed {
     /// Slot on the current page.
     slot: usize,
@@ -294,7 +291,7 @@ fn draw_page(
     let end = (start + layout.page_size()).min(view.hits.len());
 
     if view.hits.is_empty() {
-        // Zero hits under a query names the query and points at `search`.
+        // `view.hits` empty: the message names `view.query` and points at `search`.
         let lh = renderer.line_height().max(1);
         let msg = if view.has_query() {
             format!("No books match \u{201c}{}\u{201d}", view.query)
@@ -330,8 +327,8 @@ fn draw_page(
     pager::draw(fb, renderer, page, total_pages, view.filters.count());
 }
 
-/// Is this book in [`DOWNLOAD_DIR`]? Matched on the stem, which the extension
-/// swap in `convert` leaves intact.
+/// Whether `view.hits[idx]` is in [`DOWNLOAD_DIR`], matched on the stem
+/// `convert`'s extension swap leaves intact.
 fn is_downloaded(view: &View, idx: usize) -> bool {
     let Some(hit) = view.hits.get(idx) else {
         return false;
@@ -353,8 +350,7 @@ fn fill_covers(
     let covers_dir = cache::covers_dir(Path::new(BUNDLE_DIR));
     let start = page * layout.page_size();
     let end = (start + layout.page_size()).min(view.hits.len());
-    // Asked once per page: an uncached cover with no radio spends the
-    // resolver's full timeout. A cached cover skips the network.
+    // Asked once per page; `offline` skips every uncached cover.
     let offline = net::is_offline();
 
     for idx in start..end {
@@ -372,7 +368,7 @@ fn fill_covers(
                     let _ = cover_cache::store(&covers_dir, &name, &b);
                     b
                 }
-                // A missing cover leaves the placeholder.
+                // `continue` leaves the cell's placeholder.
                 Err(e) => {
                     log(format!("cover {name}: {e}"));
                     continue;
@@ -404,8 +400,8 @@ fn fill_covers(
     Ok(())
 }
 
-/// One book: its page for the `.azw3` href, the file, the Kindle thumbnail,
-/// then [`to_kfx`].
+/// One book: its page for the `.azw3` href, the donation page for the file's
+/// token, the file, the Kindle thumbnail, then [`to_kfx`].
 fn download(
     fb: &mut Framebuffer,
     input: &mut Input,
@@ -417,8 +413,8 @@ fn download(
     let (rect, cancel) = toast::draw_download(fb, renderer, &hit.title, "Fetching…");
     fb.send_update(rect, WAVEFORM_MODE_GC16)?;
 
-    // `bytes` and `text` are each one blocking call; this is the seam between
-    // them.
+    // `bytes` and `text` are each one blocking call; Cancel is polled at the
+    // seams between them.
     if working_poll(fb, input, cancel)? {
         return Ok(CANCELLED.to_string());
     }
@@ -436,10 +432,25 @@ fn download(
         return Ok(CANCELLED.to_string());
     }
 
+    let html = match client.text(&Endpoint::DonationPage(page.azw3.clone())) {
+        Ok(h) => h,
+        Err(e) => return Ok(format!("Failed: {e}")),
+    };
+    let token = match se::donation::parse(&html, &page.azw3) {
+        Ok(t) => t,
+        Err(e) => return Ok(format!("Failed: {e}")),
+    };
+
+    // `token` expires thirty seconds after issue: no `hold` or other wait
+    // belongs between here and `Endpoint::Download`.
+    if working_poll(fb, input, cancel)? {
+        return Ok(CANCELLED.to_string());
+    }
+
     let rect = toast::draw_progress(fb, renderer, &hit.title, 0, 1);
     fb.send_update(rect, WAVEFORM_MODE_DU)?;
 
-    let bytes = match client.bytes(&Endpoint::Download(page.azw3.clone())) {
+    let bytes = match client.bytes(&Endpoint::Download(page.azw3.clone(), token)) {
         Ok(b) => b,
         Err(e) => return Ok(format!("Failed: {e}")),
     };
@@ -453,10 +464,10 @@ fn download(
         Err(e) => return Ok(format!("Failed: {e}")),
     };
 
-    // Past `se::download::commit` there is nothing left to cancel.
+    // `se::download::commit` done: ticks without a Cancel check.
     working_tick(fb, input);
 
-    // `ThumbnailHref::file_name` is written verbatim. A failure leaves the
+    // `thumb.file_name()`, written verbatim. An `Err` is logged, leaving the
     // grey placeholder.
     if let Some(thumb) = page.thumbnail {
         match client.bytes(&Endpoint::Thumbnail(thumb.clone())) {
@@ -492,7 +503,7 @@ fn to_kfx(
     let rect = toast::draw_download_done(fb, renderer, &format!("{title}\nConverting to KFX…"));
     fb.send_update(rect, WAVEFORM_MODE_GC16)?;
 
-    // bokai runs for minutes; `working_tick` is what keeps the screen serviced.
+    // `convert_watched` runs for minutes, `working_tick` servicing the screen.
     match conv.convert_watched(azw3, |_| working_tick(fb, input)) {
         Ok(kfx) => {
             log(format!("converted {}", kfx.display()));
@@ -510,8 +521,7 @@ fn finish(file_name: &str) -> String {
     format!("Downloaded {file_name}")
 }
 
-/// Whatever is on the panel left there for `how_long`, with [`working_tick`]
-/// draining the X queue.
+/// Holds the panel as drawn for `how_long`, [`working_tick`] draining the X queue.
 fn hold(fb: &mut Framebuffer, input: &mut Input, how_long: Duration) {
     let until = Instant::now() + how_long;
     while Instant::now() < until {
@@ -520,10 +530,9 @@ fn hold(fb: &mut Framebuffer, input: &mut Input, how_long: Duration) {
     }
 }
 
-/// One [`install::Source`] fetched behind the download banner.
-///
-/// [`install::run`] blocks on a worker thread; this loop repaints the banner,
-/// answers Cancel, and returns [`install::Outcome::is_installed`].
+/// One [`install::Source`] fetched behind the download banner: [`install::run`]
+/// blocks on a worker thread while this loop repaints the banner, answers
+/// Cancel, and returns [`install::Outcome::is_installed`].
 fn fetch(
     fb: &mut Framebuffer,
     input: &mut Input,
@@ -565,7 +574,7 @@ fn fetch(
             InputEvent::Touch(TouchEvent::Up { x, y })
                 if !cancel.load(Ordering::Relaxed) && toast::in_rect(cancel_rect, x, y) =>
             {
-                // Whatever is in flight stops at its next chunk.
+                // `install::run` stops at its next chunk.
                 cancel.store(true, Ordering::Relaxed);
                 log(format!("{}: cancelled", source.name));
                 let rect =
@@ -592,12 +601,10 @@ fn fetch(
     Ok(outcome.is_installed())
 }
 
-/// Writes the X/eink dump [`eink::xprobe`] collects, then exits. Opens no
-/// framebuffer and draws nothing.
+/// Writes the [`eink::xprobe`] dump and exits, with no framebuffer opened.
 const PROBE_FLAG: &str = "--probe-x";
 
-/// Prints [`install::VERSION`] and exits 0, opening neither the framebuffer
-/// nor the log. `install::states_version` runs it on a staged copy.
+/// Prints [`install::VERSION`] for `install::states_version` and exits 0.
 const VERSION_FLAG: &str = "--version";
 
 fn main() {
@@ -623,8 +630,8 @@ fn run() -> anyhow::Result<()> {
     log(format!("steb {} starting", env!("CARGO_PKG_VERSION")));
 
     // ---- Device setup, before any network call -------------------------
-    // [`diag`] needs a surface and input. The `Buttons` grab precedes both: an
-    // ungrabbed press repaints the home library over this window.
+    // [`diag`] draws on `fb` and reads `input`; `Buttons::open` grabs the bezel
+    // keys from the home library.
     let mut renderer = TextRenderer::load(FONT_PX)?;
     log(format!("fonts: {}", renderer.chain_description()));
 
@@ -653,8 +660,8 @@ fn run() -> anyhow::Result<()> {
         input.describe()
     ));
 
-    // `converter` is `None` where no `convert::BIN_DIR` build runs.
-    // `ui::options` can fetch one, and the grid loop re-reads it.
+    // `converter` is `None` where no `convert::BIN_DIR` build runs, and is
+    // re-read after each `fetch` from `ui::options`.
     let mut converter = convert::locate();
     match &converter {
         Some(c) => log(format!("converter: {}", c.exe().display())),
@@ -773,22 +780,19 @@ fn run() -> anyhow::Result<()> {
     let mut down_pos: Option<(u32, u32)> = None;
 
     loop {
-        // An `Expose` lands on the X connection, which is no input device: the
-        // `Tick` that drains it should not wait out the idle timeout.
+        // `fb.raw_fd()` joins the poll set, waking `Tick` on an `Expose`.
         input.watch([fb.raw_fd(), None]);
-        // A deadline at the arm instant. Finger micro-jitter keeps `poll` busy
-        // through a hold, and no `Tick` arrives on its own.
+        // `deadline`: a `Tick` at the arm instant, however busy jitter keeps `poll`.
         let deadline = armed.as_ref().map(|a| a.down_at + ARM_THRESHOLD);
         match input.next_deadline(deadline)? {
             InputEvent::Touch(TouchEvent::Up { x, y }) => {
-                // A horizontal swipe flips the page, checked ahead of the press
-                // the `Down` armed. `take()` ends this stroke either way.
+                // `classify_swipe` runs ahead of the press `Down` armed, a swipe
+                // turning the page. `take()` ends this stroke either way.
                 if let Some(dir) = down_pos
                     .take()
                     .and_then(|(x0, y0)| classify_swipe(x0, y0, x, y, fb.var.xres))
                 {
-                    // At a page boundary the turn is a no-op and the press
-                    // outline wants clearing by hand.
+                    // `stale`: the outlined slot, redrawn when `page` stays put.
                     let stale = armed.take().map(|a| a.slot);
                     log(format!("swipe {dir:?} on page {page}"));
                     let before = page;
@@ -848,8 +852,8 @@ fn run() -> anyhow::Result<()> {
                             let before = (view.filters.clone(), view.sort);
                             let tags = view.tags.clone();
                             let has_query = view.has_query();
-                            // The page is reopened after each fetch, on
-                            // whatever landed, and closes on `Done`.
+                            // `options::run` reopens after each `fetch`, on
+                            // whatever landed, until `Done`.
                             loop {
                                 let about = options::About::read();
                                 let mut settings = options::Settings {
@@ -889,7 +893,7 @@ fn run() -> anyhow::Result<()> {
                     continue;
                 }
 
-                // A lift on a cover does nothing: the download fires from `Tick`.
+                // `Up` on a cover: a no-op, the download firing from `Tick`.
             }
             InputEvent::Touch(TouchEvent::Down { x, y }) => {
                 // `follow_orientation_now` maps the `Up` this stroke ends on.
@@ -924,8 +928,7 @@ fn run() -> anyhow::Result<()> {
             InputEvent::Touch(TouchEvent::Screenshot) => {
                 let _ = eink::screenshot::capture(&mut fb);
             }
-            // `dir` carries the orientation standing before this read; a
-            // change drops it and repaints in the new frame.
+            // `dir` predates any rotation; `follow_orientation_now` drops it and repaints.
             InputEvent::Page(dir) => {
                 if input.follow_orientation_now() {
                     layout = layout_for(&fb);
@@ -944,8 +947,7 @@ fn run() -> anyhow::Result<()> {
                     .is_some_and(|a| a.down_at.elapsed() >= ARM_THRESHOLD)
                 {
                     let a = armed.take().expect("checked above");
-                    // Drift past [`ARM_SLOP_PX`] is a drag. One cell repaints:
-                    // its `Up` is often a page-turn swipe.
+                    // Drift past `slop` is a drag: `redraw_cell!` repaints the one cell.
                     let (px, py) = input.touch_pos();
                     let slop = arm_slop(fb.var.xres);
                     if px.abs_diff(a.at.0) > slop || py.abs_diff(a.at.1) > slop {
@@ -967,7 +969,7 @@ fn run() -> anyhow::Result<()> {
                         fb.send_update(cell_rect(layout, cx, cy), WAVEFORM_MODE_DU)?;
                         std::thread::sleep(ARM_DWELL);
                     }
-                    // Fires under the finger. The lift finds `armed` taken.
+                    // [`download`] runs under the finger, `armed` taken before its `Up`.
                     log(format!(
                         "arm fired ({:?}) on {}",
                         a.down_at.elapsed(),
@@ -990,9 +992,9 @@ fn run() -> anyhow::Result<()> {
                     repaint!();
                     continue;
                 }
-                // Nothing else drains the X queue. Any of a cover, a relayout
-                // or a rotation takes `armed` with it: the repaint below
-                // erases `grid::outline_cell`.
+                // `fb.pump_events()`, the one drain of the X queue. `armed`
+                // clears on a cover, relayout or rotation: `repaint!` erases
+                // its `grid::outline_cell`.
                 let pump = fb.pump_events();
                 if let Some(covered) = pump.covered {
                     (armed, down_pos) = (None, None);
@@ -1005,7 +1007,7 @@ fn run() -> anyhow::Result<()> {
                     layout = layout_for(&fb);
                 }
                 match pump.covered {
-                    // Covered: the panel belongs to the window over this one.
+                    // Covered: nothing drawn under the window over this one.
                     Some(true) => {}
                     // Uncovered: drawn without an `Expose` to ask for it.
                     Some(false) => repaint!(),

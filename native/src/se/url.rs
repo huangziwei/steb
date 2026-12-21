@@ -1,6 +1,6 @@
-//! Every URL Steb fetches, as a closed set of types. [`Endpoint`] carries no
-//! general constructor; the two hrefs read from markup go through
-//! [`DownloadHref::parse`] and [`CoverHref::parse`].
+//! [`Endpoint`]: every URL fetched, a closed set with no general constructor.
+//! [`BookPath`], [`DownloadHref`], [`DownloadToken`], [`CoverHref`] and
+//! [`ThumbnailHref`] each enter through a `parse` that checks their shape.
 
 use std::fmt;
 
@@ -69,8 +69,8 @@ impl BookPath {
     }
 }
 
-/// A `.azw3` href from a book page's `class="amazon"` link. The slug carries
-/// translator segments (`homer_the-iliad_alexander-pope.azw3`).
+/// A `.azw3` href from a book page's `class="amazon"` link, translator
+/// segments and all (`homer_the-iliad_alexander-pope.azw3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadHref(String);
 
@@ -85,7 +85,7 @@ impl DownloadHref {
             return Err(bad());
         }
         let ok_book = book.split('/').all(is_slug_group);
-        // Filenames are slugs joined by `_`, plus the extension.
+        // `stem`: slugs joined by `_`.
         let stem = file.trim_end_matches(".azw3");
         let ok_file = is_slug_group(stem);
         if !ok_book || !ok_file {
@@ -97,6 +97,35 @@ impl DownloadHref {
     /// The filename, as `se::download::commit` writes it.
     pub fn file_name(&self) -> &str {
         self.0.rsplit('/').next().unwrap_or_default()
+    }
+}
+
+/// A donation page's `download-token`, `<expiry>.<signature>`: a Unix time and
+/// 64 lowercase hex digits over it and the file's path, good for thirty seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadToken(String);
+
+impl DownloadToken {
+    /// The token in `raw`, a refresh target that must be `href` itself under
+    /// `?download-token=` and nothing else.
+    pub fn parse(raw: &str, href: &DownloadHref) -> Result<Self, BadUrl> {
+        let bad = || BadUrl(raw.to_string());
+        let path = raw.strip_prefix(ORIGIN).unwrap_or(raw);
+        let token = path
+            .strip_prefix(href.0.as_str())
+            .and_then(|query| query.strip_prefix("?download-token="))
+            .ok_or_else(bad)?;
+        let (expiry, signature) = token.split_once('.').ok_or_else(bad)?;
+        let ok_expiry =
+            (1..=12).contains(&expiry.len()) && expiry.bytes().all(|b| b.is_ascii_digit());
+        let ok_signature = signature.len() == 64
+            && signature
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !ok_expiry || !ok_signature {
+            return Err(bad());
+        }
+        Ok(Self(token.to_string()))
     }
 }
 
@@ -123,7 +152,7 @@ impl CoverHref {
         if segs.next().is_some() {
             return Err(bad());
         }
-        // Slug here is `author_title`, so `_` is legal on top of the slug set.
+        // `slug`: `author_title`, a slug group.
         let ok_slug = is_slug_group(slug);
         let ok_sha = !sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit());
         if !ok_slug || !ok_sha || !file.ends_with(".jpg") {
@@ -219,7 +248,7 @@ impl Sort {
     }
 }
 
-/// Results per listing request. One of three values SE accepts.
+/// Results per listing request, one of the three accepted `per-page` values.
 pub const PER_PAGE: u16 = 48;
 
 /// One listing request. `query: None` browses.
@@ -254,8 +283,10 @@ pub enum Endpoint {
     Listing(Listing),
     /// A book's own page, carrying its `.azw3` href.
     Book(BookPath),
-    /// The `.azw3` itself, under `?source=download`.
-    Download(DownloadHref),
+    /// The bare `.azw3` href: a donation page carrying the [`DownloadToken`].
+    DonationPage(DownloadHref),
+    /// The `.azw3` itself, under its donation page's [`DownloadToken`].
+    Download(DownloadHref, DownloadToken),
     /// A cover image for the grid.
     Cover(CoverHref),
     /// The Kindle home-screen thumbnail for a downloaded book.
@@ -278,7 +309,7 @@ impl Endpoint {
                 for tag in &l.tags {
                     q.push(format!("tags%5B%5D={}", encode(tag)));
                 }
-                // Omitted for a [`SortState`] default, leaving SE's own.
+                // No `sort=` for `sort: None`, leaving the site's default order.
                 let has_query = l.query.as_deref().is_some_and(|t| !t.is_empty());
                 if let Some(s) = l.sort.and_then(|s| s.as_param(has_query)) {
                     q.push(format!("sort={s}"));
@@ -287,8 +318,8 @@ impl Endpoint {
                 format!("{ORIGIN}/ebooks?{}", q.join("&"))
             }
             Endpoint::Book(p) => format!("{ORIGIN}{}", p.as_path()),
-            // `?source=download` in place of the interstitial the bare href serves.
-            Endpoint::Download(d) => format!("{ORIGIN}{}?source=download", d.0),
+            Endpoint::DonationPage(d) => format!("{ORIGIN}{}", d.0),
+            Endpoint::Download(d, t) => format!("{ORIGIN}{}?download-token={}", d.0, t.0),
             Endpoint::Cover(c) => format!("{ORIGIN}{}", c.path),
             Endpoint::Thumbnail(t) => format!("{ORIGIN}{}", t.path),
             Endpoint::Feed => format!("{ORIGIN}/feeds/atom/new-releases"),
@@ -321,7 +352,7 @@ mod tests {
 
     #[test]
     fn book_path_accepts_two_translators_in_one_segment() {
-        // Two translators join with `_` inside the third segment.
+        // `louise-maude_aylmer-maude`: two translators in one segment.
         assert_eq!(
             BookPath::parse("/ebooks/leo-tolstoy/war-and-peace/louise-maude_aylmer-maude")
                 .unwrap()
@@ -332,7 +363,7 @@ mod tests {
 
     #[test]
     fn book_path_rejects_anything_that_is_not_a_book() {
-        // `/honeypot`, the path robots.txt disallows.
+        // `/honeypot`, the one path disallowed to every crawler.
         assert!(BookPath::parse("/honeypot").is_err());
         assert!(BookPath::parse("https://example.com/ebooks/a/b").is_err());
         assert!(BookPath::parse("/ebooks/bram-stoker").is_err());
@@ -341,16 +372,75 @@ mod tests {
         assert!(BookPath::parse("/ebooks/Bram-Stoker/dracula").is_err());
     }
 
+    const DRACULA_AZW3: &str = "/ebooks/bram-stoker/dracula/downloads/bram-stoker_dracula.azw3";
+    const TOKEN: &str =
+        "1797809834.836db6dbd8eeca02bafad256e33b78abd9992f7d6f9f2446685d2c92b151e5de";
+
     #[test]
-    fn download_href_round_trips_and_adds_source_param() {
-        let d =
-            DownloadHref::parse("/ebooks/bram-stoker/dracula/downloads/bram-stoker_dracula.azw3")
-                .unwrap();
+    fn the_bare_href_is_the_donation_page() {
+        let d = DownloadHref::parse(DRACULA_AZW3).unwrap();
         assert_eq!(d.file_name(), "bram-stoker_dracula.azw3");
         assert_eq!(
-            Endpoint::Download(d).to_url(),
-            "https://standardebooks.org/ebooks/bram-stoker/dracula/downloads/bram-stoker_dracula.azw3?source=download"
+            Endpoint::DonationPage(d).to_url(),
+            "https://standardebooks.org/ebooks/bram-stoker/dracula/downloads/bram-stoker_dracula.azw3"
         );
+    }
+
+    #[test]
+    fn the_file_is_fetched_under_its_token() {
+        let d = DownloadHref::parse(DRACULA_AZW3).unwrap();
+        let t =
+            DownloadToken::parse(&format!("{DRACULA_AZW3}?download-token={TOKEN}"), &d).unwrap();
+        assert_eq!(
+            Endpoint::Download(d, t).to_url(),
+            format!("https://standardebooks.org{DRACULA_AZW3}?download-token={TOKEN}")
+        );
+    }
+
+    #[test]
+    fn a_token_is_read_only_from_a_refresh_back_to_the_same_file() {
+        let d = DownloadHref::parse(DRACULA_AZW3).unwrap();
+        // The full-URL form names the same file.
+        assert!(
+            DownloadToken::parse(
+                &format!("{ORIGIN}{DRACULA_AZW3}?download-token={TOKEN}"),
+                &d
+            )
+            .is_ok()
+        );
+        for raw in [
+            format!("/honeypot?download-token={TOKEN}"),
+            format!(
+                "/ebooks/homer/the-iliad/downloads/homer_the-iliad.azw3?download-token={TOKEN}"
+            ),
+            format!("https://example.com{DRACULA_AZW3}?download-token={TOKEN}"),
+            format!("{DRACULA_AZW3}?source=download"),
+            format!("{DRACULA_AZW3}?download-token={TOKEN}&amp;source=download"),
+            format!("{DRACULA_AZW3}?source=download&amp;download-token={TOKEN}"),
+        ] {
+            assert!(DownloadToken::parse(&raw, &d).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_token_has_the_shape_se_signs() {
+        let d = DownloadHref::parse(DRACULA_AZW3).unwrap();
+        let (expiry, signature) = TOKEN.split_once('.').unwrap();
+        for token in [
+            String::new(),
+            expiry.to_string(),
+            format!(".{signature}"),
+            format!("1234567890123.{signature}"),
+            format!("{expiry}.{}", &signature[1..]),
+            format!("{expiry}.{signature}0"),
+            format!("{expiry}.{}", signature.to_uppercase()),
+            format!("{expiry}.{}", signature.replacen('8', "g", 1)),
+            format!("-1.{signature}"),
+            format!("{expiry}.{signature}/../../honeypot"),
+        ] {
+            let raw = format!("{DRACULA_AZW3}?download-token={token}");
+            assert!(DownloadToken::parse(&raw, &d).is_err(), "{token}");
+        }
     }
 
     #[test]
